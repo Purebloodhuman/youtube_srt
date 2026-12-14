@@ -1,0 +1,12 @@
+backend/.venv/
+backend/temp/
+**/__pycache__/
+*.py[cod]
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+yt-dlp>=2025.1.15
+faster-whisper>=1.1.0
+opencc-python-reimplemented>=0.1.7
+nvidia-cublas-cu12>=12.4.5.8
+nvidia-cudnn-cu12>=9.1.0.70
