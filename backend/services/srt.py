@@ -2,7 +2,12 @@ import html
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .chinese import clean_chinese_cue_text, has_whisper_pause_artifact, strip_whisper_artifacts
+from .chinese import (
+    clean_chinese_cue_text,
+    get_chinese_word_boundaries,
+    has_whisper_pause_artifact,
+    strip_whisper_artifacts,
+)
 
 
 def format_timestamp(seconds: float) -> str:
@@ -61,6 +66,7 @@ _CLAUSE_PUNCT = ("，", "、", "；", "：", ",", ";", ":")
 _ALL_SPLIT_PUNCT = _STRONG_END_PUNCT + _CLAUSE_PUNCT
 
 _STANDALONE_ZH_SINGLE = {"哇", "不", "好", "嗯", "快", "啊", "哦", "哎", "哼", "嘿", "喂", "咦", "哈"}
+_DANGLING_ZH_MODIFIERS = {"还", "的", "在", "都", "就", "很", "也", "不", "被", "把", "跟", "对", "向", "给", "和", "或", "而"}
 _OUTRO_HALLUCINATIONS = {"感谢观看", "谢谢观看", "感谢收看", "谢谢收看", "请订阅", "感谢您的观看"}
 
 
@@ -101,16 +107,64 @@ def _is_trailing_orphan_after_punct(buf_tokens: List[Tuple[str, float, float]], 
     return None
 
 
+def _find_internal_clause_split_index(
+    buf_tokens: List[Tuple[str, float, float, int]],
+    is_cjk: bool,
+) -> Optional[int]:
+    """
+    When hitting the duration/length cap, prefer splitting at the latest earlier comma/clause
+    boundary if the left side is a complete readable clause (>= 4 CJK chars / >= 12 Latin chars).
+    """
+    min_left = 4 if is_cjk else 12
+    for idx in range(len(buf_tokens) - 1, 0, -1):
+        t = buf_tokens[idx - 1][0].strip()
+        if t and t.endswith(_ALL_SPLIT_PUNCT):
+            left_text = "".join(tok[0] for tok in buf_tokens[:idx]).strip()
+            if _strip_punct_len(left_text) >= min_left:
+                return idx
+    return None
+
+
+def _find_jieba_split_index(
+    buf_tokens: List[Tuple[str, float, float, int]],
+    word_boundaries: set[int],
+) -> Optional[int]:
+    """
+    Ensure forced cue splits land on a clean jieba Chinese word boundary and avoid
+    leaving a dangling modifier/adverb (e.g. '还', '的', '把') stranded at the end of a cue.
+    """
+    if len(buf_tokens) < 2:
+        return None
+
+    last_text = buf_tokens[-1][0].strip()
+    ends_dangling_modifier = last_text in _DANGLING_ZH_MODIFIERS
+
+    # Already on a clean word boundary and not a dangling modifier -> safe to flush as-is
+    if buf_tokens[-1][3] in word_boundaries and not ends_dangling_modifier:
+        return None
+
+    # Walk backwards to the latest clean jieba word boundary that isn't a dangling modifier
+    for idx in range(len(buf_tokens) - 1, 0, -1):
+        if buf_tokens[idx - 1][3] in word_boundaries:
+            prev_text = buf_tokens[idx - 1][0].strip()
+            if prev_text not in _DANGLING_ZH_MODIFIERS or idx <= 2:
+                return idx
+
+    return None
+
+
 def split_segment_to_cues(
     segment: Any,
     language: str,
     is_chinese: bool,
     chinese_script: str,
     start_index: int = 1,
+    word_aware_cjk_split: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Split a Whisper segment into readable, sentence-synced subtitle cues (typically 1-5s)
-    using word-level timestamps, natural pauses, punctuation, and DTW orphan re-attachment.
+    using word-level timestamps, natural pauses, punctuation, DTW orphan re-attachment,
+    and optional jieba word-aware CJK boundary alignment.
     """
     is_cjk = is_chinese or _is_cjk_script_lang(language)
     max_chars = 22 if is_cjk else 46
@@ -123,10 +177,25 @@ def split_segment_to_cues(
     results: List[Dict[str, Any]] = []
 
     if words:
-        buf_tokens: List[Tuple[str, float, float]] = []
-        prev_word_end: Optional[float] = None
+        # Optional full-segment jieba word boundary lookahead (strictly opt-in)
+        word_boundaries: Optional[set[int]] = None
+        if word_aware_cjk_split and is_chinese:
+            full_text_parts: List[str] = []
+            for w in words:
+                raw_part = str(getattr(w, "word", "") or "")
+                if has_whisper_pause_artifact(raw_part):
+                    raw_part = strip_whisper_artifacts(raw_part, "")
+                if raw_part.strip():
+                    full_text_parts.append(raw_part)
+            full_seg_text = "".join(full_text_parts)
+            if full_seg_text:
+                word_boundaries = get_chinese_word_boundaries(full_seg_text)
 
-        def emit_tokens(tokens: List[Tuple[str, float, float]]) -> None:
+        buf_tokens: List[Tuple[str, float, float, int]] = []
+        prev_word_end: Optional[float] = None
+        char_cursor = 0
+
+        def emit_tokens(tokens: List[Tuple[str, float, float, int]]) -> None:
             if not tokens:
                 return
             raw_text = "".join(t[0] for t in tokens)
@@ -147,6 +216,7 @@ def split_segment_to_cues(
 
             # Handle natural speech pause before this word
             if buf_tokens and prev_word_end is not None and (w_start - prev_word_end) >= pause_gap_s:
+                gap = w_start - prev_word_end
                 cur_text = "".join(t[0] for t in buf_tokens).strip()
                 core_len = _strip_punct_len(cur_text)
                 ends_strong = cur_text.endswith(_STRONG_END_PUNCT)
@@ -159,17 +229,29 @@ def split_segment_to_cues(
                     and cur_text not in _STANDALONE_ZH_SINGLE
                 )
                 if is_leading_orphan:
-                    # Re-anchor orphan timestamp cleanly to just before the rest of the word
                     anchored_start = max(0.0, w_start - 0.12)
-                    buf_tokens = [(t[0], anchored_start, w_start) for t in buf_tokens]
+                    buf_tokens = [(t[0], anchored_start, w_start, t[3]) for t in buf_tokens]
                 else:
                     # Case 2: Trailing 1-2 char fragment after internal punctuation (e.g. '很久很久以前，海' | '边有一座山')
-                    split_at = _is_trailing_orphan_after_punct(buf_tokens, is_cjk)
+                    split_at = _is_trailing_orphan_after_punct(
+                        [(t[0], t[1], t[2]) for t in buf_tokens], is_cjk
+                    )
                     if split_at is not None:
                         emit_tokens(buf_tokens[:split_at])
                         tail = buf_tokens[split_at:]
                         anchored_start = max(0.0, w_start - 0.12)
-                        buf_tokens = [(t[0], anchored_start, w_start) for t in tail]
+                        buf_tokens = [(t[0], anchored_start, w_start, t[3]) for t in tail]
+                    elif word_boundaries is not None and buf_tokens[-1][3] not in word_boundaries:
+                        # Opt-in jieba guard: avoid splitting inside a Chinese word on a short pause
+                        jieba_idx = _find_jieba_split_index(buf_tokens, word_boundaries)
+                        if jieba_idx is not None and (core_len >= 6 or gap >= 0.85):
+                            emit_tokens(buf_tokens[:jieba_idx])
+                            tail = buf_tokens[jieba_idx:]
+                            anchored_start = max(0.0, w_start - 0.12)
+                            buf_tokens = [(t[0], anchored_start, w_start, t[3]) for t in tail]
+                        elif gap >= 0.85:
+                            flush_all()
+                        # else: brief pause inside a single Chinese word -> keep attached
                     else:
                         flush_all()
 
@@ -177,7 +259,8 @@ def split_segment_to_cues(
             if is_chinese and has_whisper_pause_artifact(raw_w):
                 cleaned_part = strip_whisper_artifacts(raw_w, "").strip()
                 if cleaned_part:
-                    buf_tokens.append((cleaned_part, w_start, w_end))
+                    char_cursor += len(cleaned_part)
+                    buf_tokens.append((cleaned_part, w_start, w_end, char_cursor))
                 if buf_tokens:
                     flush_all()
                 prev_word_end = w_end
@@ -187,7 +270,8 @@ def split_segment_to_cues(
                 prev_word_end = w_end
                 continue
 
-            buf_tokens.append((raw_w, w_start, w_end))
+            char_cursor += len(raw_w)
+            buf_tokens.append((raw_w, w_start, w_end, char_cursor))
             prev_word_end = w_end
 
             cur_text = "".join(t[0] for t in buf_tokens).strip()
@@ -204,11 +288,19 @@ def split_segment_to_cues(
             elif ends_clause and (char_len >= soft_chars or cue_dur >= 2.8):
                 flush_all()
             elif char_len >= max_chars or cue_dur >= max_cue_dur_s:
-                # Prefer splitting at an earlier internal punctuation mark rather than mid-word
-                split_at = _is_trailing_orphan_after_punct(buf_tokens, is_cjk)
-                if split_at is not None:
-                    emit_tokens(buf_tokens[:split_at])
-                    buf_tokens = buf_tokens[split_at:]
+                # 1. Prefer splitting cleanly at an earlier internal comma/clause boundary
+                clause_idx = _find_internal_clause_split_index(buf_tokens, is_cjk)
+                if clause_idx is not None:
+                    emit_tokens(buf_tokens[:clause_idx])
+                    buf_tokens = buf_tokens[clause_idx:]
+                elif word_boundaries is not None:
+                    # 2. Keep Chinese words intact and avoid dangling modifiers using jieba
+                    jieba_idx = _find_jieba_split_index(buf_tokens, word_boundaries)
+                    if jieba_idx is not None:
+                        emit_tokens(buf_tokens[:jieba_idx])
+                        buf_tokens = buf_tokens[jieba_idx:]
+                    else:
+                        flush_all()
                 else:
                     flush_all()
 

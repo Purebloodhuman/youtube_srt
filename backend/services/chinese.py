@@ -2,6 +2,24 @@ import re
 from typing import List, Optional
 
 _CONVERTERS = {}
+_JIEBA_READY = False
+
+
+def get_chinese_word_boundaries(text: str) -> set[int]:
+    """Return character offsets that fall on valid jieba Chinese word boundaries."""
+    global _JIEBA_READY
+    import jieba
+
+    if not _JIEBA_READY:
+        jieba.setLogLevel(20)  # suppress verbose init logs
+        _JIEBA_READY = True
+
+    boundaries: set[int] = {0}
+    pos = 0
+    for token in jieba.cut(text, cut_all=False):
+        pos += len(token)
+        boundaries.add(pos)
+    return boundaries
 
 # Minimal prompts using ONLY single-token '。' (avoids Whisper large-v3-turbo's [171, 120, ...] full-width token bug)
 SIMPLIFIED_PROMPT = "简体中文。"

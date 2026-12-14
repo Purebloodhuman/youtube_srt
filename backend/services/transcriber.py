@@ -210,6 +210,7 @@ class TranscriberEngine:
                 is_chinese=is_zh,
                 chinese_script=chinese_script,
                 start_index=len(cues) + 1,
+                word_aware_cjk_split=True,
             )
 
             for cue in seg_cues:
